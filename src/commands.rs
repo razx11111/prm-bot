@@ -1,4 +1,4 @@
-use crate::sheets::{fetch_column_counts, fetch_feedbacks, fetch_project_edition_counts};
+use crate::sheets::{fetch_column_counts_since, fetch_feedbacks, fetch_project_edition_counts_since};
 use crate::types::{Context, Error};
 
 pub async fn check_eligibility(ctx: &Context<'_>) -> Result<bool, Error> {
@@ -88,16 +88,37 @@ pub async fn check_eligibility(ctx: &Context<'_>) -> Result<bool, Error> {
 
 #[poise::command(slash_command)]
 pub async fn lspe(ctx: Context<'_>) -> Result<(), Error> {
-    if check_eligibility(&ctx).await? == false {
+    if !check_eligibility(&ctx).await? {
         return Ok(());
     }
 
     ctx.defer().await?;
     let data = ctx.data();
-    let counts = fetch_column_counts(&data.hub, &data.spreadsheet_id, "Feedback pentru persoana").await?;
+
+    let since_row = {
+        let guard = data.last_lspe_row.lock().unwrap();
+        *guard
+    };
+
+    let (counts, new_max_row) = fetch_column_counts_since(
+        &data.hub,
+        &data.spreadsheet_id,
+        "Feedback pentru persoana",
+        since_row,
+    )
+    .await?;
+
+    {
+        let mut guard = data.last_lspe_row.lock().unwrap();
+        *guard = new_max_row;
+    }
 
     if counts.is_empty() {
-        ctx.say("No entries found for persons.").await?;
+        if since_row == 0 {
+            ctx.say("No entries found for persons.").await?;
+        } else {
+            ctx.say("Nu au aparut persoane noi de la ultimul /lspe.").await?;
+        }
     } else {
         let mut response = String::new();
         for (person, count) in counts {
@@ -116,10 +137,30 @@ pub async fn lspr(ctx: Context<'_>) -> Result<(), Error> {
 
     ctx.defer().await?;
     let data = ctx.data();
-    let counts = fetch_project_edition_counts(&data.hub, &data.spreadsheet_id).await?;
+
+    let since_row = {
+        let guard = data.last_lspr_row.lock().unwrap();
+        *guard
+    };
+
+    let (counts, new_max_row) = fetch_project_edition_counts_since(
+        &data.hub,
+        &data.spreadsheet_id,
+        since_row,
+    )
+    .await?;
+
+    {
+        let mut guard = data.last_lspr_row.lock().unwrap();
+        *guard = new_max_row;
+    }
 
     if counts.is_empty() {
-        ctx.say("No entries found for projects.").await?;
+        if since_row == 0 {
+            ctx.say("No entries found for projects.").await?;
+        } else {
+            ctx.say("Nu au aparut proiecte noi de la ultimul /lspr.").await?;
+        }
     } else {
         let mut response = String::new();
         for ((project, edition), count) in counts {
@@ -135,11 +176,55 @@ pub async fn lspr(ctx: Context<'_>) -> Result<(), Error> {
 }
 
 #[poise::command(slash_command)]
+pub async fn lstsk(ctx: Context<'_>) -> Result<(), Error> {
+    if !check_eligibility(&ctx).await? {
+        return Ok(());
+    }
+
+    ctx.defer().await?;
+    let data = ctx.data();
+
+    let since_row = {
+        let guard = data.last_lstsk_row.lock().unwrap();
+        *guard
+    };
+
+    let (counts, new_max_row) = fetch_column_counts_since(
+        &data.hub,
+        &data.spreadsheet_id,
+        "Tip de task",
+        since_row,
+    )
+    .await?;
+
+    {
+        let mut guard = data.last_lstsk_row.lock().unwrap();
+        *guard = new_max_row;
+    }
+
+    if counts.is_empty() {
+        if since_row == 0 {
+            ctx.say("No entries found for task types.").await?;
+        } else {
+            ctx.say("Nu au aparut task-uri noi de la ultimul /lstsk.").await?;
+        }
+    } else {
+        let mut response = String::new();
+        for (task_type, count) in counts {
+            response.push_str(&format!("{} {}\n", task_type, count));
+        }
+        ctx.say(response).await?;
+    }
+    Ok(())
+}
+
+#[poise::command(slash_command)]
 pub async fn choose(
     ctx: Context<'_>,
-    #[description = "In cadrul proiectului (ex: FII Practic)"] project_name: String,
-    #[description = "Editia (ex: 2024)"] project_edition: String,
-    #[description = "Feedback pentru persoana (ex: Ion Popescu)"] person: String,
+    #[description = "In cadrul proiectului (ex: FII Practic)"] project_name: Option<String>,
+    #[description = "Editia (ex: 2024)"] project_edition: Option<String>,
+    #[description = "Feedback pentru persoana (ex: Ion Popescu)"] person: Option<String>,
+    #[description = "Tip de task (ex: Postari)"] task_name: Option<String>,
 ) -> Result<(), Error> {
     if !check_eligibility(&ctx).await? {
         return Ok(());
@@ -150,24 +235,40 @@ pub async fn choose(
     let feedbacks = fetch_feedbacks(
         &data.hub,
         &data.spreadsheet_id,
-        Some(&project_name),
-        Some(&project_edition),
-        Some(&person),
+        project_name.as_deref(),
+        project_edition.as_deref(),
+        person.as_deref(),
+        task_name.as_deref(),
         None,
     )
     .await?;
 
+    let mut criteria = Vec::new();
+    if let Some(ref p) = project_name {
+        criteria.push(format!("proiect: '{}'", p));
+    }
+    if let Some(ref e) = project_edition {
+        criteria.push(format!("editia: '{}'", e));
+    }
+    if let Some(ref pers) = person {
+        criteria.push(format!("persoana: '{}'", pers));
+    }
+    if let Some(ref t) = task_name {
+        criteria.push(format!("task: '{}'", t));
+    }
+
     if feedbacks.is_empty() {
-        ctx.say(format!(
-            "Nu exista feedback pentru '{}' (editia '{}') - persoana '{}'.",
-            project_name, project_edition, person
-        ))
-        .await?;
+        if criteria.is_empty() {
+            ctx.say("Nu ati specificat niciun filtru pentru comanda /choose.").await?;
+        } else {
+            ctx.say(format!("Nu exista feedback pentru {}.", criteria.join(", "))).await?;
+        }
     } else {
-        let mut response = format!(
-            "**Feedback pentru {} (proiect: {}, editia: {}):**\n",
-            person, project_name, project_edition
-        );
+        let mut response = if criteria.is_empty() {
+            "**Feedback:**\n".to_string()
+        } else {
+            format!("**Feedback pentru ({}):**\n", criteria.join(", "))
+        };
         for (i, fb) in feedbacks.iter().enumerate() {
             response.push_str(&format!("{}. {}\n", i + 1, fb));
         }

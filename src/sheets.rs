@@ -16,6 +16,7 @@ pub async fn fetch_feedbacks(
     project_name: Option<&str>,
     project_edition: Option<&str>,
     person: Option<&str>,
+    task_name: Option<&str>,
     general_query: Option<&str>,
 ) -> Result<Vec<String>, google_sheets4::Error> {
     let range = "Form Responses 1";
@@ -42,6 +43,7 @@ pub async fn fetch_feedbacks(
     let mut person_col = None;
     let mut edition_col = None;
     let mut project_col = None;
+    let mut task_col = None;
     let mut feedback_text_col = None;
 
     for (idx, header) in headers.iter().enumerate() {
@@ -52,6 +54,8 @@ pub async fn fetch_feedbacks(
             edition_col = Some(idx);
         } else if h_lower.contains("in cadrul proiectului") || h_lower.contains("în cadrul proiectului") {
             project_col = Some(idx);
+        } else if h_lower.contains("tip de task") || h_lower.contains("task") {
+            task_col = Some(idx);
         } else if h_lower == "feedback:" || h_lower == "feedback" || (h_lower.contains("feedback") && !h_lower.contains("persoana")) {
             feedback_text_col = Some(idx);
         }
@@ -60,7 +64,8 @@ pub async fn fetch_feedbacks(
     let person_idx = person_col.unwrap_or(1);
     let edition_idx = edition_col.unwrap_or(2);
     let project_idx = project_col.unwrap_or(3);
-    let feedback_idx = feedback_text_col.unwrap_or(4);
+    let task_idx = task_col.unwrap_or(4);
+    let feedback_idx = feedback_text_col.unwrap_or(5);
 
     let get_cell = |row: &[serde_json::Value], idx: usize| -> String {
         row.get(idx).map(value_to_string).unwrap_or_default()
@@ -70,7 +75,8 @@ pub async fn fetch_feedbacks(
 
     let has_specific_filters = project_name.map_or(false, |s| !s.trim().is_empty())
         || project_edition.map_or(false, |s| !s.trim().is_empty())
-        || person.map_or(false, |s| !s.trim().is_empty());
+        || person.map_or(false, |s| !s.trim().is_empty())
+        || task_name.map_or(false, |s| !s.trim().is_empty());
 
     for row in row_values.iter().skip(1) {
         if has_specific_filters {
@@ -99,6 +105,16 @@ pub async fn fetch_feedbacks(
                 if !pers_trim.is_empty() {
                     let cell_val = get_cell(row, person_idx);
                     if !cell_val.to_lowercase().contains(&pers_trim.to_lowercase()) {
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(p_task) = task_name {
+                let t_trim = p_task.trim();
+                if !t_trim.is_empty() {
+                    let cell_val = get_cell(row, task_idx);
+                    if !cell_val.to_lowercase().contains(&t_trim.to_lowercase()) {
                         continue;
                     }
                 }
@@ -134,11 +150,12 @@ pub async fn fetch_feedbacks(
     Ok(feedbacks)
 }
 
-pub async fn fetch_column_counts(
+pub async fn fetch_column_counts_since(
     hub: &SheetsHub,
     spreadsheet_id: &str,
     header_substring: &str,
-) -> Result<BTreeMap<String, usize>, google_sheets4::Error> {
+    since_row_idx: usize,
+) -> Result<(BTreeMap<String, usize>, usize), google_sheets4::Error> {
     let range = "Form Responses 1";
     let result = hub
         .spreadsheets()
@@ -150,11 +167,12 @@ pub async fn fetch_column_counts(
 
     let row_values = match result.1.values {
         Some(rows) => rows,
-        None => return Ok(counts),
+        None => return Ok((counts, 0)),
     };
 
-    if row_values.is_empty() {
-        return Ok(counts);
+    let total_rows = row_values.len();
+    if total_rows <= 1 {
+        return Ok((counts, total_rows.saturating_sub(1)));
     }
 
     let headers: Vec<String> = row_values[0]
@@ -172,10 +190,16 @@ pub async fn fetch_column_counts(
 
     let col_idx = match target_col {
         Some(idx) => idx,
-        None => return Ok(counts),
+        None => return Ok((counts, total_rows - 1)),
     };
 
-    for row in row_values.iter().skip(1) {
+    let start_skip = if since_row_idx >= total_rows - 1 {
+        total_rows
+    } else {
+        std::cmp::max(1, since_row_idx + 1)
+    };
+
+    for row in row_values.iter().skip(start_skip) {
         if let Some(cell) = row.get(col_idx) {
             let val = value_to_string(cell);
             let val_trimmed = val.trim();
@@ -188,13 +212,14 @@ pub async fn fetch_column_counts(
         }
     }
 
-    Ok(counts)
+    Ok((counts, total_rows - 1))
 }
 
-pub async fn fetch_project_edition_counts(
+pub async fn fetch_project_edition_counts_since(
     hub: &SheetsHub,
     spreadsheet_id: &str,
-) -> Result<BTreeMap<(String, String), usize>, google_sheets4::Error> {
+    since_row_idx: usize,
+) -> Result<(BTreeMap<(String, String), usize>, usize), google_sheets4::Error> {
     let range = "Form Responses 1";
     let result = hub
         .spreadsheets()
@@ -206,11 +231,12 @@ pub async fn fetch_project_edition_counts(
 
     let row_values = match result.1.values {
         Some(rows) => rows,
-        None => return Ok(counts),
+        None => return Ok((counts, 0)),
     };
 
-    if row_values.is_empty() {
-        return Ok(counts);
+    let total_rows = row_values.len();
+    if total_rows <= 1 {
+        return Ok((counts, total_rows.saturating_sub(1)));
     }
 
     let headers: Vec<String> = row_values[0]
@@ -237,7 +263,13 @@ pub async fn fetch_project_edition_counts(
         row.get(idx).map(value_to_string).unwrap_or_default()
     };
 
-    for row in row_values.iter().skip(1) {
+    let start_skip = if since_row_idx >= total_rows - 1 {
+        total_rows
+    } else {
+        std::cmp::max(1, since_row_idx + 1)
+    };
+
+    for row in row_values.iter().skip(start_skip) {
         let project = get_cell(row, p_idx);
         let edition = get_cell(row, e_idx);
 
@@ -254,7 +286,7 @@ pub async fn fetch_project_edition_counts(
         }
     }
 
-    Ok(counts)
+    Ok((counts, total_rows - 1))
 }
 
 #[derive(Debug, Clone)]

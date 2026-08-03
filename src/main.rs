@@ -44,6 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         commands: vec![
             commands::lspe(),
             commands::lspr(),
+            commands::lstsk(),
             commands::choose(),
         ],
         ..Default::default()
@@ -53,8 +54,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .options(options)
         .setup(move |ctx, _ready, framework| {
             Box::pin(async move {
-                poise::builtins::register_globally(ctx, &framework.options().commands).await?;
-                println!("Discord bot online and slash commands registered globally!");
+                if let Ok(guild_id_str) = env::var("GUILD_ID") {
+                    if let Ok(guild_id_u64) = guild_id_str.trim().parse::<u64>() {
+                        let guild_id = serenity::GuildId::new(guild_id_u64);
+                        poise::builtins::register_in_guild(ctx, &framework.options().commands, guild_id).await?;
+                        println!("Registered slash commands instantly in guild {}!", guild_id);
+                    } else {
+                        poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                        println!("Discord bot online and slash commands registered globally!");
+                    }
+                } else {
+                    poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                    println!("Discord bot online and slash commands registered globally!");
+                }
 
                 if let Ok(ch_str) = env::var("NOTIFICATION_CHANNEL_ID") {
                     if let Ok(ch_id) = ch_str.trim().parse::<u64>() {
@@ -72,6 +84,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(Data {
                     hub,
                     spreadsheet_id,
+                    last_lspe_row: std::sync::Mutex::new(0),
+                    last_lspr_row: std::sync::Mutex::new(0),
+                    last_lstsk_row: std::sync::Mutex::new(0),
                 })
             })
         })
