@@ -1,13 +1,15 @@
-Discord bot for the PR&Media department
+<p>
+<h3>Discord bot for the PR&Media department</h3> <br>
 
-fetches feedback from an excel connected to feedback form answers and manages them trough commands
+fetches feedback from an excel connected to feedback form answers and manages them trough commands <br>
 
-/lstsk - list recent feedbacks categorized by task     (an example for the result of an /lstsk command would be: Desen 2 General 1   ....)
+<code> /lstsk </code> - list recent feedbacks categorized by task     (an example for the result of an /lstsk command would be: Desen 2 General 1   ....) <br>
 
-/lspr  - --||--                               project 
+<code> /lspr </code>  - --||--                               project  <br>
 
-/lspe  - --||--                               person
+<code> /lspe </code> - --||--                               person <br>
 
-/choose task_name - query that returns all feedbacks for the selected task
+<code> /choose task_name </code> - query that returns all feedbacks for the selected task <br>
 
-/choose project_name project_edition [person]    - you get the gist
+<code> /choose project_name project_edition [person] </code>  - you get the gist 
+</p>
