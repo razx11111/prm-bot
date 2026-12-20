@@ -30,5 +30,14 @@ jobs:
       - run: cargo build --release
       - run: cargo run
         env:
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          BOT_APPLICATION_ID: ${{ secrets.BOT_APPLICATION_ID }}
+          BOT_PUBLIC_KEY: ${{ secrets.BOT_PUBLIC_KEY }}
+          BOT_PERMISSION_INTEGER: ${{ secrets.BOT_PERMISSION_INTEGER }}
+          PRM_ROLE_ID: ${{ secrets.PRM_ROLE_ID }}
+          NOTIFICATION_CHANNEL_ID: ${{ secrets.NOTIFICATION_CHANNEL_ID }}
+          GUILD_ID: ${{ secrets.GUILD_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

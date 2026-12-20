@@ -17,12 +17,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let spreadsheet_id = env::var("SPREADSHEET_ID")
         .expect("SPREADSHEET_ID must be set in .env");
-    let key_path = env::var("GOOGLE_APPLICATION_CREDENTIALS")
-        .expect("GOOGLE_APPLICATION_CREDENTIALS must be set in .env");
+    let credentials = env::var("GOOGLE_APPLICATION_CREDENTIALS")
+        .expect("GOOGLE_APPLICATION_CREDENTIALS must be set in .env or environment");
     let token = env::var("BOT_TOKEN")
         .expect("BOT_TOKEN must be set in .env");
 
-    let secret = yup_oauth2::read_service_account_key(key_path).await?;
+    let secret = if credentials.trim_start().starts_with('{') {
+        yup_oauth2::parse_service_account_key(credentials)?
+    } else {
+        yup_oauth2::read_service_account_key(credentials).await?
+    };
     let auth = yup_oauth2::ServiceAccountAuthenticator::builder(secret)
         .build()
         .await?;
