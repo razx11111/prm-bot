@@ -2,17 +2,16 @@
 name = "pmr-bot"
 version = "0.1.0"
 edition = "2024"
+autobins = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-google-sheets4 = "7.0"
-yup-oauth2 = "12.0"
-tokio = { version = "1.0", features = ["full"] }
-hyper = "1.0"
-hyper-util = "0.1"
-http-body-util = "0.1"
-hyper-rustls = { version = "0.27", features = ["native-tokio", "ring"] }
+worker = "0.9.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-dotenvy = "0.15"
-poise = "*"
-rustls = "0.23.42"
+ed25519-dalek = "3.0.0"
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
+base64 = "0.22"
+hex = "0.4"

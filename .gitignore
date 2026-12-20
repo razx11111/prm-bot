@@ -1,3 +1,7 @@
 /target
+/build
+/.wrangler
 /.env
+/.dev.vars
+/secrets.json
 /src/prm-bot-32b6f2335a0c.json

@@ -9,13 +9,13 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: cargo test
 
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   release:
@@ -23,21 +23,147 @@ jobs:
     runs-on: ubuntu-latest
     needs: [test, lint]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
         with:
-          node-version: '16'
-      - run: cargo build --release
-      - run: cargo run
+          node-version: '24'
+
+      - name: Add wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Cache Rust build and worker-build
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/bin/worker-build
+            ~/.cargo/bin/wasm-bindgen
+            target
+          key: ${{ runner.os }}-wasm-worker-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-wasm-worker-
+
+      - name: Install worker-build
+        run: command -v worker-build >/dev/null 2>&1 || cargo install -q worker-build --version 0.9.0 --locked
+
+      - name: Provision or resolve Cloudflare KV namespace (BOT_STATE)
         env:
-          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
-          GOOGLE_APPLICATION_CREDENTIALS: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          KV_TITLE="pmr-bot-BOT_STATE"
+          API_BASE="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/storage/kv/namespaces"
+
+          LIST_RESP=$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" "${API_BASE}?per_page=100")
+          KV_ID=$(echo "$LIST_RESP" | jq -r --arg title "$KV_TITLE" '.result[]? | select(.title == $title) | .id' | head -n 1)
+
+          if [ -z "$KV_ID" ]; then
+            CREATE_RESP=$(curl -sS -X POST "$API_BASE" \
+              -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n --arg title "$KV_TITLE" '{title: $title}')")
+            KV_ID=$(echo "$CREATE_RESP" | jq -r '.result.id // empty')
+            if [ -z "$KV_ID" ]; then
+              echo "Failed to create KV namespace '$KV_TITLE'. Ensure CF_API_TOKEN has 'Workers KV Storage: Edit' permission."
+              echo "Cloudflare API response: $CREATE_RESP"
+              exit 1
+            fi
+          fi
+
+          echo "Using KV namespace $KV_TITLE ($KV_ID)"
+          echo "id = \"${KV_ID}\"" >> wrangler.toml
+
+      - name: Deploy Worker to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: npx --yes wrangler@4 deploy
+
+      - name: Sync Worker secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          S_SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          S_GOOGLE_APPLICATION_CREDENTIALS: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS }}
+          S_BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          S_BOT_APPLICATION_ID: ${{ secrets.BOT_APPLICATION_ID }}
+          S_BOT_PUBLIC_KEY: ${{ secrets.BOT_PUBLIC_KEY }}
+          S_PRM_ROLE_ID: ${{ secrets.PRM_ROLE_ID }}
+          S_NOTIFICATION_CHANNEL_ID: ${{ secrets.NOTIFICATION_CHANNEL_ID }}
+          S_GUILD_ID: ${{ secrets.GUILD_ID }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f secrets.json' EXIT
+          jq -n \
+            --arg SPREADSHEET_ID "${S_SPREADSHEET_ID:-}" \
+            --arg GOOGLE_APPLICATION_CREDENTIALS "${S_GOOGLE_APPLICATION_CREDENTIALS:-}" \
+            --arg BOT_TOKEN "${S_BOT_TOKEN:-}" \
+            --arg BOT_APPLICATION_ID "${S_BOT_APPLICATION_ID:-}" \
+            --arg BOT_PUBLIC_KEY "${S_BOT_PUBLIC_KEY:-}" \
+            --arg PRM_ROLE_ID "${S_PRM_ROLE_ID:-}" \
+            --arg NOTIFICATION_CHANNEL_ID "${S_NOTIFICATION_CHANNEL_ID:-}" \
+            --arg GUILD_ID "${S_GUILD_ID:-}" \
+            '{
+              SPREADSHEET_ID: $SPREADSHEET_ID,
+              GOOGLE_APPLICATION_CREDENTIALS: $GOOGLE_APPLICATION_CREDENTIALS,
+              BOT_TOKEN: $BOT_TOKEN,
+              BOT_APPLICATION_ID: $BOT_APPLICATION_ID,
+              BOT_PUBLIC_KEY: $BOT_PUBLIC_KEY,
+              PRM_ROLE_ID: $PRM_ROLE_ID,
+              NOTIFICATION_CHANNEL_ID: $NOTIFICATION_CHANNEL_ID,
+              GUILD_ID: $GUILD_ID
+            } | with_entries(select(.value != ""))' > secrets.json
+          npx --yes wrangler@4 secret bulk secrets.json
+
+      - name: Register Discord slash commands
+        env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           BOT_APPLICATION_ID: ${{ secrets.BOT_APPLICATION_ID }}
-          BOT_PUBLIC_KEY: ${{ secrets.BOT_PUBLIC_KEY }}
-          BOT_PERMISSION_INTEGER: ${{ secrets.BOT_PERMISSION_INTEGER }}
-          PRM_ROLE_ID: ${{ secrets.PRM_ROLE_ID }}
-          NOTIFICATION_CHANNEL_ID: ${{ secrets.NOTIFICATION_CHANNEL_ID }}
           GUILD_ID: ${{ secrets.GUILD_ID }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          UA="DiscordBot (https://github.com/pmr-bot, 0.1.0)"
+          APP_ID="${BOT_APPLICATION_ID:-}"
+          if [ -z "$APP_ID" ]; then
+            APP_ID=$(curl -fsS -H "Authorization: Bot ${BOT_TOKEN}" -H "User-Agent: ${UA}" \
+              "https://discord.com/api/v10/applications/@me" | jq -r '.id')
+          fi
+
+          COMMANDS=$(jq -c -n '[
+            {"name":"lspe","description":"Listeaza persoanele noi cu feedback de la ultimul /lspe","type":1},
+            {"name":"lspr","description":"Listeaza proiectele noi cu feedback de la ultimul /lspr","type":1},
+            {"name":"lstsk","description":"Listeaza task-urile noi cu feedback de la ultimul /lstsk","type":1},
+            {"name":"choose","description":"Afiseaza feedback-ul filtrat dupa proiect, editie, persoana sau task","type":1,"options":[
+              {"name":"project_name","description":"In cadrul proiectului (ex: FII Practic)","type":3,"required":false},
+              {"name":"project_edition","description":"Editia (ex: 2024)","type":3,"required":false},
+              {"name":"person","description":"Feedback pentru persoana (ex: Ion Popescu)","type":3,"required":false},
+              {"name":"task_name","description":"Tip de task (ex: Postari)","type":3,"required":false}
+            ]}
+          ]')
+
+          if [ -n "${GUILD_ID:-}" ]; then
+            HTTP_CODE=$(curl -sS -o /tmp/reg_resp.json -w "%{http_code}" -X PUT \
+              -H "Authorization: Bot ${BOT_TOKEN}" \
+              -H "User-Agent: ${UA}" \
+              -H "Content-Type: application/json" \
+              -d "$COMMANDS" \
+              "https://discord.com/api/v10/applications/${APP_ID}/guilds/${GUILD_ID}/commands")
+            if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+              echo "Registered slash commands in guild ${GUILD_ID}"
+              exit 0
+            elif [ "$HTTP_CODE" -eq 403 ]; then
+              echo "Warning: 403 Missing Access for guild ${GUILD_ID}, falling back to global command registration"
+            else
+              echo "Guild command registration failed (HTTP $HTTP_CODE): $(cat /tmp/reg_resp.json)"
+              exit 1
+            fi
+          fi
+
+          curl -fsS -X PUT \
+            -H "Authorization: Bot ${BOT_TOKEN}" \
+            -H "User-Agent: ${UA}" \
+            -H "Content-Type: application/json" \
+            -d "$COMMANDS" \
+            "https://discord.com/api/v10/applications/${APP_ID}/commands" > /dev/null
+          echo "Registered slash commands globally"

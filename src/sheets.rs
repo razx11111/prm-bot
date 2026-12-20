@@ -1,5 +1,200 @@
-use crate::types::SheetsHub;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use rsa::pkcs1::DecodeRsaPrivateKey;
+use rsa::pkcs8::DecodePrivateKey;
+use rsa::sha2::Sha256;
+use rsa::PrivateKey;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use worker::wasm_bindgen::JsValue;
+use worker::{Date, Fetch, Headers, Method, Request, RequestInit};
+
+fn default_token_uri() -> String {
+    "https://oauth2.googleapis.com/token".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServiceAccountKey {
+    pub client_email: String,
+    pub private_key: String,
+    #[serde(default = "default_token_uri")]
+    pub token_uri: String,
+}
+
+#[derive(Serialize)]
+struct JwtHeader<'a> {
+    alg: &'a str,
+    typ: &'a str,
+}
+
+#[derive(Serialize)]
+struct JwtClaims<'a> {
+    iss: &'a str,
+    scope: &'a str,
+    aud: &'a str,
+    iat: u64,
+    exp: u64,
+}
+
+#[derive(Deserialize)]
+struct OAuthTokenResponse {
+    access_token: String,
+}
+
+#[derive(Deserialize)]
+struct ValueRange {
+    #[serde(default)]
+    values: Option<Vec<Vec<serde_json::Value>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackRow {
+    pub person: String,
+    pub edition: String,
+    pub project: String,
+    pub feedback: String,
+    pub timestamp: String,
+}
+
+/// Build and sign an RS256 JWT assertion for a Google Service Account.
+pub fn create_google_jwt(sa: &ServiceAccountKey, now_secs: u64) -> Result<String, String> {
+    let header = JwtHeader {
+        alg: "RS256",
+        typ: "JWT",
+    };
+    let claims = JwtClaims {
+        iss: &sa.client_email,
+        scope: "https://www.googleapis.com/auth/spreadsheets.readonly",
+        aud: &sa.token_uri,
+        iat: now_secs,
+        exp: now_secs + 3600,
+    };
+
+    let header_json = serde_json::to_vec(&header).map_err(|e| format!("JWT header error: {e}"))?;
+    let claims_json = serde_json::to_vec(&claims).map_err(|e| format!("JWT claims error: {e}"))?;
+
+    let header_b64 = URL_SAFE_NO_PAD.encode(header_json);
+    let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json);
+    let signing_input = format!("{header_b64}.{claims_b64}");
+
+    let key = if sa.private_key.contains("BEGIN RSA PRIVATE KEY") {
+        PrivateKey::from_pkcs1_pem(&sa.private_key)
+            .map_err(|e| format!("Failed to parse PKCS#1 private key: {e}"))?
+    } else {
+        PrivateKey::from_pkcs8_pem(&sa.private_key)
+            .map_err(|e| format!("Failed to parse PKCS#8 private key: {e}"))?
+    };
+
+    let signature = key
+        .pkcs1v15_sign::<Sha256>(signing_input.as_bytes())
+        .map_err(|e| format!("Failed to sign JWT: {e}"))?;
+    let sig_b64 = URL_SAFE_NO_PAD.encode(signature);
+
+    Ok(format!("{signing_input}.{sig_b64}"))
+}
+
+/// Exchange a Google Service Account JSON key for an OAuth2 access token,
+/// caching the token in Workers KV for 55 minutes when available.
+pub async fn get_google_access_token(
+    credentials_json: &str,
+    kv: Option<&worker::kv::KvStore>,
+) -> Result<String, String> {
+    if let Some(store) = kv
+        && let Ok(Some(cached)) = store.get("google_access_token").text().await
+        && !cached.is_empty()
+    {
+        return Ok(cached);
+    }
+
+    let sa: ServiceAccountKey = serde_json::from_str(credentials_json)
+        .map_err(|e| format!("Invalid GOOGLE_APPLICATION_CREDENTIALS JSON: {e}"))?;
+
+    let now_secs = Date::now().as_millis() / 1000;
+    let jwt = create_google_jwt(&sa, now_secs)?;
+
+    let headers = Headers::new();
+    headers
+        .set("Content-Type", "application/x-www-form-urlencoded")
+        .map_err(|e| format!("Header error: {e:?}"))?;
+
+    let body = format!(
+        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={jwt}"
+    );
+
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(JsValue::from_str(&body)));
+
+    let req = Request::new_with_init(&sa.token_uri, &init)
+        .map_err(|e| format!("OAuth request build error: {e:?}"))?;
+    let mut resp = Fetch::Request(req)
+        .send()
+        .await
+        .map_err(|e| format!("OAuth fetch error: {e:?}"))?;
+
+    let status = resp.status_code();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("OAuth response read error: {e:?}"))?;
+
+    if !(200..=299).contains(&status) {
+        return Err(format!("Google OAuth error ({status}): {text}"));
+    }
+
+    let parsed: OAuthTokenResponse =
+        serde_json::from_str(&text).map_err(|e| format!("OAuth JSON parse error: {e}"))?;
+
+    if let Some(store) = kv
+        && let Ok(put) = store.put("google_access_token", &parsed.access_token)
+    {
+        let _ = put.expiration_ttl(3300).execute().await;
+    }
+
+    Ok(parsed.access_token)
+}
+
+/// Fetch all rows from `"Form Responses 1"` via Google Sheets REST API v4.
+pub async fn fetch_sheet_rows(
+    access_token: &str,
+    spreadsheet_id: &str,
+) -> Result<Vec<Vec<serde_json::Value>>, String> {
+    let url = format!(
+        "https://sheets.googleapis.com/v4/spreadsheets/{}/values/Form%20Responses%201",
+        spreadsheet_id.trim()
+    );
+
+    let headers = Headers::new();
+    headers
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .map_err(|e| format!("Header error: {e:?}"))?;
+
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get).with_headers(headers);
+
+    let req = Request::new_with_init(&url, &init)
+        .map_err(|e| format!("Sheets request build error: {e:?}"))?;
+    let mut resp = Fetch::Request(req)
+        .send()
+        .await
+        .map_err(|e| format!("Sheets fetch error: {e:?}"))?;
+
+    let status = resp.status_code();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Sheets response read error: {e:?}"))?;
+
+    if !(200..=299).contains(&status) {
+        return Err(format!("Google Sheets API error ({status}): {text}"));
+    }
+
+    let vr: ValueRange =
+        serde_json::from_str(&text).map_err(|e| format!("Sheets JSON parse error: {e}"))?;
+
+    Ok(vr.values.unwrap_or_default())
+}
 
 pub fn value_to_string(val: &serde_json::Value) -> String {
     match val {
@@ -10,36 +205,19 @@ pub fn value_to_string(val: &serde_json::Value) -> String {
     }
 }
 
-pub async fn fetch_feedbacks(
-    hub: &SheetsHub,
-    spreadsheet_id: &str,
+pub fn parse_feedbacks(
+    row_values: &[Vec<serde_json::Value>],
     project_name: Option<&str>,
     project_edition: Option<&str>,
     person: Option<&str>,
     task_name: Option<&str>,
     general_query: Option<&str>,
-) -> Result<Vec<String>, Box<google_sheets4::Error>> {
-    let range = "Form Responses 1";
-    let result = hub
-        .spreadsheets()
-        .values_get(spreadsheet_id, range)
-        .doit()
-        .await
-        .map_err(Box::new)?;
-
-    let row_values = match result.1.values {
-        Some(rows) => rows,
-        None => return Ok(Vec::new()),
-    };
-
+) -> Vec<String> {
     if row_values.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
-    let headers: Vec<String> = row_values[0]
-        .iter()
-        .map(value_to_string)
-        .collect();
+    let headers: Vec<String> = row_values[0].iter().map(value_to_string).collect();
 
     let mut person_col = None;
     let mut edition_col = None;
@@ -53,11 +231,16 @@ pub async fn fetch_feedbacks(
             person_col = Some(idx);
         } else if h_lower.contains("editia") || h_lower.contains("ediția") {
             edition_col = Some(idx);
-        } else if h_lower.contains("in cadrul proiectului") || h_lower.contains("în cadrul proiectului") {
+        } else if h_lower.contains("in cadrul proiectului")
+            || h_lower.contains("în cadrul proiectului")
+        {
             project_col = Some(idx);
         } else if h_lower.contains("tip de task") || h_lower.contains("task") {
             task_col = Some(idx);
-        } else if h_lower == "feedback:" || h_lower == "feedback" || (h_lower.contains("feedback") && !h_lower.contains("persoana")) {
+        } else if h_lower == "feedback:"
+            || h_lower == "feedback"
+            || (h_lower.contains("feedback") && !h_lower.contains("persoana"))
+        {
             feedback_text_col = Some(idx);
         }
     }
@@ -148,43 +331,29 @@ pub async fn fetch_feedbacks(
         }
     }
 
-    Ok(feedbacks)
+    feedbacks
 }
 
-pub async fn fetch_column_counts_since(
-    hub: &SheetsHub,
-    spreadsheet_id: &str,
+pub fn parse_column_counts_since(
+    row_values: &[Vec<serde_json::Value>],
     header_substring: &str,
     since_row_idx: usize,
-) -> Result<(BTreeMap<String, usize>, usize), Box<google_sheets4::Error>> {
-    let range = "Form Responses 1";
-    let result = hub
-        .spreadsheets()
-        .values_get(spreadsheet_id, range)
-        .doit()
-        .await
-        .map_err(Box::new)?;
-
+) -> (BTreeMap<String, usize>, usize) {
     let mut counts = BTreeMap::new();
-
-    let row_values = match result.1.values {
-        Some(rows) => rows,
-        None => return Ok((counts, 0)),
-    };
 
     let total_rows = row_values.len();
     if total_rows <= 1 {
-        return Ok((counts, total_rows.saturating_sub(1)));
+        return (counts, total_rows.saturating_sub(1));
     }
 
-    let headers: Vec<String> = row_values[0]
-        .iter()
-        .map(value_to_string)
-        .collect();
+    let headers: Vec<String> = row_values[0].iter().map(value_to_string).collect();
 
     let mut target_col = None;
     for (idx, header) in headers.iter().enumerate() {
-        if header.to_lowercase().contains(&header_substring.to_lowercase()) {
+        if header
+            .to_lowercase()
+            .contains(&header_substring.to_lowercase())
+        {
             target_col = Some(idx);
             break;
         }
@@ -192,7 +361,7 @@ pub async fn fetch_column_counts_since(
 
     let col_idx = match target_col {
         Some(idx) => idx,
-        None => return Ok((counts, total_rows - 1)),
+        None => return (counts, total_rows - 1),
     };
 
     let start_skip = if since_row_idx >= total_rows - 1 {
@@ -214,45 +383,30 @@ pub async fn fetch_column_counts_since(
         }
     }
 
-    Ok((counts, total_rows - 1))
+    (counts, total_rows - 1)
 }
 
-pub async fn fetch_project_edition_counts_since(
-    hub: &SheetsHub,
-    spreadsheet_id: &str,
+pub fn parse_project_edition_counts_since(
+    row_values: &[Vec<serde_json::Value>],
     since_row_idx: usize,
-) -> Result<(BTreeMap<(String, String), usize>, usize), Box<google_sheets4::Error>> {
-    let range = "Form Responses 1";
-    let result = hub
-        .spreadsheets()
-        .values_get(spreadsheet_id, range)
-        .doit()
-        .await
-        .map_err(Box::new)?;
-
+) -> (BTreeMap<(String, String), usize>, usize) {
     let mut counts = BTreeMap::new();
-
-    let row_values = match result.1.values {
-        Some(rows) => rows,
-        None => return Ok((counts, 0)),
-    };
 
     let total_rows = row_values.len();
     if total_rows <= 1 {
-        return Ok((counts, total_rows.saturating_sub(1)));
+        return (counts, total_rows.saturating_sub(1));
     }
 
-    let headers: Vec<String> = row_values[0]
-        .iter()
-        .map(value_to_string)
-        .collect();
+    let headers: Vec<String> = row_values[0].iter().map(value_to_string).collect();
 
     let mut project_col = None;
     let mut edition_col = None;
 
     for (idx, header) in headers.iter().enumerate() {
         let h_lower = header.to_lowercase();
-        if h_lower.contains("in cadrul proiectului") || h_lower.contains("în cadrul proiectului") {
+        if h_lower.contains("in cadrul proiectului")
+            || h_lower.contains("în cadrul proiectului")
+        {
             project_col = Some(idx);
         } else if h_lower.contains("editia") || h_lower.contains("ediția") {
             edition_col = Some(idx);
@@ -289,43 +443,15 @@ pub async fn fetch_project_edition_counts_since(
         }
     }
 
-    Ok((counts, total_rows - 1))
+    (counts, total_rows - 1)
 }
 
-#[derive(Debug, Clone)]
-pub struct FeedbackRow {
-    pub person: String,
-    pub edition: String,
-    pub project: String,
-    pub feedback: String,
-    pub timestamp: String,
-}
-
-pub async fn fetch_all_feedback_rows(
-    hub: &SheetsHub,
-    spreadsheet_id: &str,
-) -> Result<Vec<FeedbackRow>, Box<google_sheets4::Error>> {
-    let range = "Form Responses 1";
-    let result = hub
-        .spreadsheets()
-        .values_get(spreadsheet_id, range)
-        .doit()
-        .await
-        .map_err(Box::new)?;
-
-    let row_values = match result.1.values {
-        Some(rows) => rows,
-        None => return Ok(Vec::new()),
-    };
-
+pub fn parse_all_feedback_rows(row_values: &[Vec<serde_json::Value>]) -> Vec<FeedbackRow> {
     if row_values.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
 
-    let headers: Vec<String> = row_values[0]
-        .iter()
-        .map(value_to_string)
-        .collect();
+    let headers: Vec<String> = row_values[0].iter().map(value_to_string).collect();
 
     let mut person_col = None;
     let mut edition_col = None;
@@ -339,9 +465,14 @@ pub async fn fetch_all_feedback_rows(
             person_col = Some(idx);
         } else if h_lower.contains("editia") || h_lower.contains("ediția") {
             edition_col = Some(idx);
-        } else if h_lower.contains("in cadrul proiectului") || h_lower.contains("în cadrul proiectului") {
+        } else if h_lower.contains("in cadrul proiectului")
+            || h_lower.contains("în cadrul proiectului")
+        {
             project_col = Some(idx);
-        } else if h_lower == "feedback:" || h_lower == "feedback" || (h_lower.contains("feedback") && !h_lower.contains("persoana")) {
+        } else if h_lower == "feedback:"
+            || h_lower == "feedback"
+            || (h_lower.contains("feedback") && !h_lower.contains("persoana"))
+        {
             feedback_text_col = Some(idx);
         } else if h_lower.contains("timestamp") || h_lower.contains("marcaj temporal") {
             timestamp_col = Some(idx);
@@ -374,66 +505,5 @@ pub async fn fetch_all_feedback_rows(
         });
     }
 
-    Ok(rows)
-}
-
-pub async fn start_feedback_notifier(
-    http: std::sync::Arc<poise::serenity_prelude::Http>,
-    hub: std::sync::Arc<SheetsHub>,
-    spreadsheet_id: String,
-    channel_id: poise::serenity_prelude::ChannelId,
-) {
-    let poll_interval_secs = std::env::var("POLL_INTERVAL_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(60);
-
-    println!(
-        "Feedback notifier started for channel {} (polling every {}s)...",
-        channel_id, poll_interval_secs
-    );
-
-    let mut last_seen_count = match fetch_all_feedback_rows(&hub, &spreadsheet_id).await {
-        Ok(rows) => rows.len(),
-        Err(e) => {
-            eprintln!("Initial feedback fetch failed: {:?}", e);
-            0
-        }
-    };
-
-    loop {
-        tokio::time::sleep(tokio::time::Duration::from_secs(poll_interval_secs)).await;
-
-        match fetch_all_feedback_rows(&hub, &spreadsheet_id).await {
-            Ok(current_rows) => {
-                let current_count = current_rows.len();
-
-                if current_count > last_seen_count {
-                    for row in &current_rows[last_seen_count..current_count] {
-                        let time_str = if row.timestamp.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", row.timestamp.trim())
-                        };
-                        let msg = format!(
-                            "🔔 **Feedback Nou Primit!**{}\n**Persoana:** {}\n**Proiect:** {} ({})\n**Feedback:**\n> {}",
-                            time_str, row.person, row.project, row.edition, row.feedback
-                        );
-                        if let Err(e) = channel_id.say(&http, &msg).await {
-                            eprintln!(
-                                "Failed to send feedback notification to channel {}: {:?}. (Ensure bot has 'View Channel' and 'Send Messages' permissions in that channel!)",
-                                channel_id, e
-                            );
-                        }
-                    }
-                    last_seen_count = current_count;
-                } else if current_count < last_seen_count {
-                    last_seen_count = current_count;
-                }
-            }
-            Err(e) => {
-                eprintln!("Error polling feedback from Google Sheets: {:?}", e);
-            }
-        }
-    }
+    rows
 }
