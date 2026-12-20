@@ -68,17 +68,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Discord bot online and slash commands registered globally!");
                 }
 
-                if let Ok(ch_str) = env::var("NOTIFICATION_CHANNEL_ID") {
-                    if let Ok(ch_id) = ch_str.trim().parse::<u64>() {
-                        let http = ctx.http.clone();
-                        let hub_clone = hub.clone();
-                        let sheet_id_clone = spreadsheet_id.clone();
-                        let channel = serenity::ChannelId::new(ch_id);
+                if let Ok(ch_str) = env::var("NOTIFICATION_CHANNEL_ID")
+                    && let Ok(ch_id) = ch_str.trim().parse::<u64>()
+                {
+                    let http = ctx.http.clone();
+                    let hub_clone = hub.clone();
+                    let sheet_id_clone = spreadsheet_id.clone();
+                    let channel = serenity::ChannelId::new(ch_id);
 
-                        tokio::spawn(async move {
-                            sheets::start_feedback_notifier(http, hub_clone, sheet_id_clone, channel).await;
-                        });
-                    }
+                    tokio::spawn(async move {
+                        sheets::start_feedback_notifier(http, hub_clone, sheet_id_clone, channel).await;
+                    });
                 }
 
                 Ok(Data {

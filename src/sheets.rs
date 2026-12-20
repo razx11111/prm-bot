@@ -18,13 +18,14 @@ pub async fn fetch_feedbacks(
     person: Option<&str>,
     task_name: Option<&str>,
     general_query: Option<&str>,
-) -> Result<Vec<String>, google_sheets4::Error> {
+) -> Result<Vec<String>, Box<google_sheets4::Error>> {
     let range = "Form Responses 1";
     let result = hub
         .spreadsheets()
         .values_get(spreadsheet_id, range)
         .doit()
-        .await?;
+        .await
+        .map_err(Box::new)?;
 
     let row_values = match result.1.values {
         Some(rows) => rows,
@@ -73,10 +74,10 @@ pub async fn fetch_feedbacks(
 
     let mut feedbacks = Vec::new();
 
-    let has_specific_filters = project_name.map_or(false, |s| !s.trim().is_empty())
-        || project_edition.map_or(false, |s| !s.trim().is_empty())
-        || person.map_or(false, |s| !s.trim().is_empty())
-        || task_name.map_or(false, |s| !s.trim().is_empty());
+    let has_specific_filters = project_name.is_some_and(|s| !s.trim().is_empty())
+        || project_edition.is_some_and(|s| !s.trim().is_empty())
+        || person.is_some_and(|s| !s.trim().is_empty())
+        || task_name.is_some_and(|s| !s.trim().is_empty());
 
     for row in row_values.iter().skip(1) {
         if has_specific_filters {
@@ -155,13 +156,14 @@ pub async fn fetch_column_counts_since(
     spreadsheet_id: &str,
     header_substring: &str,
     since_row_idx: usize,
-) -> Result<(BTreeMap<String, usize>, usize), google_sheets4::Error> {
+) -> Result<(BTreeMap<String, usize>, usize), Box<google_sheets4::Error>> {
     let range = "Form Responses 1";
     let result = hub
         .spreadsheets()
         .values_get(spreadsheet_id, range)
         .doit()
-        .await?;
+        .await
+        .map_err(Box::new)?;
 
     let mut counts = BTreeMap::new();
 
@@ -219,13 +221,14 @@ pub async fn fetch_project_edition_counts_since(
     hub: &SheetsHub,
     spreadsheet_id: &str,
     since_row_idx: usize,
-) -> Result<(BTreeMap<(String, String), usize>, usize), google_sheets4::Error> {
+) -> Result<(BTreeMap<(String, String), usize>, usize), Box<google_sheets4::Error>> {
     let range = "Form Responses 1";
     let result = hub
         .spreadsheets()
         .values_get(spreadsheet_id, range)
         .doit()
-        .await?;
+        .await
+        .map_err(Box::new)?;
 
     let mut counts = BTreeMap::new();
 
@@ -301,13 +304,14 @@ pub struct FeedbackRow {
 pub async fn fetch_all_feedback_rows(
     hub: &SheetsHub,
     spreadsheet_id: &str,
-) -> Result<Vec<FeedbackRow>, google_sheets4::Error> {
+) -> Result<Vec<FeedbackRow>, Box<google_sheets4::Error>> {
     let range = "Form Responses 1";
     let result = hub
         .spreadsheets()
         .values_get(spreadsheet_id, range)
         .doit()
-        .await?;
+        .await
+        .map_err(Box::new)?;
 
     let row_values = match result.1.values {
         Some(rows) => rows,

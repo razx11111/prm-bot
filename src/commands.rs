@@ -34,10 +34,10 @@ pub async fn check_eligibility(ctx: &Context<'_>) -> Result<bool, Error> {
 
     let mut target_matched = false;
 
-    if let Some(target_id_str) = std::env::var("PRM_ROLE_ID").or_else(|_| std::env::var("PR_ROLE_ID")).ok() {
-        if member.roles.iter().any(|id| id.to_string() == target_id_str.trim()) {
-            target_matched = true;
-        }
+    if let Ok(target_id_str) = std::env::var("PRM_ROLE_ID").or_else(|_| std::env::var("PR_ROLE_ID"))
+        && member.roles.iter().any(|id| id.to_string() == target_id_str.trim())
+    {
+        target_matched = true;
     }
 
     if !target_matched {
